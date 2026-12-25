@@ -12,6 +12,11 @@ import {
 import { Bet } from '../types/bets';
 import { COMMON_BOOKMAKERS, COMMON_SPORTS } from '../data/sampleBets';
 
+function getLocalTodayYMD(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
 interface NewBetModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -41,9 +46,7 @@ export const NewBetModal: React.FC<NewBetModalProps> = ({
   const [sport, setSport] = useState<string>(() => {
     return localStorage.getItem('bt_last_sport') || 'Fútbol';
   });
-  const [eventDate, setEventDate] = useState<string>(
-    new Date().toISOString().split('T')[0]
-  );
+  const [eventDate, setEventDate] = useState<string>(() => getLocalTodayYMD());
   const [error, setError] = useState<string | null>(null);
 
   const stakeInputRef = useRef<HTMLInputElement>(null);
@@ -51,6 +54,7 @@ export const NewBetModal: React.FC<NewBetModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setError(null);
+      setEventDate(getLocalTodayYMD());
       // Recuperar última casa y deporte de localStorage al abrir
       const lastBm = localStorage.getItem('bt_last_bookmaker');
       const lastSp = localStorage.getItem('bt_last_sport');
@@ -113,6 +117,8 @@ export const NewBetModal: React.FC<NewBetModalProps> = ({
       localStorage.setItem('bt_last_sport', sport.trim());
     }
 
+    const resolvedEventDate = eventDate.trim() || getLocalTodayYMD();
+
     if (category === 'value') {
       onAddBet({
         stake: numericStake,
@@ -120,7 +126,7 @@ export const NewBetModal: React.FC<NewBetModalProps> = ({
         bookmaker: bookmaker.trim(),
         event: event.trim() || undefined,
         sport: sport.trim() || undefined,
-        event_date: eventDate || undefined,
+        event_date: resolvedEventDate,
         category: 'value',
       });
     } else {
@@ -131,7 +137,7 @@ export const NewBetModal: React.FC<NewBetModalProps> = ({
         bookmaker: bookmaker.trim(),
         event: event.trim() ? `[MATCHED] ${event.trim()}` : '[MATCHED] Bono / Promoción',
         sport: sport.trim() || 'Promociones',
-        event_date: eventDate || undefined,
+        event_date: resolvedEventDate,
         status: matchedStatus,
         profit: matchedStatus === 'won' ? numericMatchedProfit : 0,
         category: 'matched',

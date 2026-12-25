@@ -45,6 +45,8 @@ import {
   calculateBookmakerStats,
   calculateComparativeMetrics,
   calculateStrategyStats,
+  extractStableYMD,
+  parseLocalDateFromYMD,
 } from '../utils/metrics';
 import { AdvancedAnalyticsSection } from './AdvancedAnalyticsSection';
 import { AccountInsightsTicker } from './AccountInsightsTicker';
@@ -72,10 +74,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [bookmakerSelectedMonth, setBookmakerSelectedMonth] = useState<string>('all');
   const [bookmakerExpandedRows, setBookmakerExpandedRows] = useState<Record<string, boolean>>({});
 
-  // Estados para la tarjeta de Beneficio Hoy / Ayer y el modal de desglose
-  const [dayCardPeriod, setDayCardPeriod] = useState<'today' | 'yesterday'>('today');
+  // Estados para la tarjeta de Beneficio Total Combinado / Mensual
+  const [totalCardPeriod, setTotalCardPeriod] = useState<'total' | 'monthly'>('total');
+
+  // Estados para la tarjeta de Beneficio Hoy / Ayer / Semana y el modal de desglose
+  const [dayCardPeriod, setDayCardPeriod] = useState<'today' | 'yesterday' | 'week'>('today');
   const [isDayBreakdownOpen, setIsDayBreakdownOpen] = useState(false);
-  const [breakdownActiveTab, setBreakdownActiveTab] = useState<'today' | 'yesterday'>('today');
+  const [breakdownActiveTab, setBreakdownActiveTab] = useState<'today' | 'yesterday' | 'week'>('today');
 
   const valueBets = React.useMemo(() => {
     return bets.filter((b) => !b.category || b.category === 'value');
@@ -96,11 +101,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       resolved = resolved.filter((b) => b.category === 'matched');
     }
 
-    // Ordenar cronológicamente (más antigua a más reciente)
+    // Ordenar cronológicamente por fecha real del evento (más antigua a más reciente)
     resolved.sort((a, b) => {
-      const dateA = a.event_date || a.created_at;
-      const dateB = b.event_date || b.created_at;
-      return new Date(dateA).getTime() - new Date(dateB).getTime();
+      const ymdA = extractStableYMD(a) || '';
+      const ymdB = extractStableYMD(b) || '';
+      if (ymdA !== ymdB) return ymdA.localeCompare(ymdB);
+      return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
     });
 
     if (resolved.length === 0) {
@@ -119,29 +125,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       };
     }
 
-    // 2. Filtrar por período temporal
+    // 2. Filtrar por período temporal usando la fecha real del evento (sin desfase UTC)
     let periodBets = resolved;
     if (chartPeriod === '7d' || chartPeriod === '30d') {
       const daysCount = chartPeriod === '7d' ? 7 : 30;
-      const nowMs = Date.now();
-      const cutoffFromNow = nowMs - daysCount * 86400000;
+      const todayNoon = new Date();
+      todayNoon.setHours(12, 0, 0, 0);
+      const cutoffFromNow = todayNoon.getTime() - (daysCount - 1) * 86400000;
+
+      const getBetEventMs = (b: Bet) => {
+        const ymd = extractStableYMD(b);
+        return ymd ? parseLocalDateFromYMD(ymd).getTime() : NaN;
+      };
 
       const hasRecent = resolved.some((b) => {
-        const t = new Date(b.event_date || b.created_at).getTime();
-        return t >= cutoffFromNow;
+        const t = getBetEventMs(b);
+        return !isNaN(t) && t >= cutoffFromNow;
       });
 
       let cutoffMs = cutoffFromNow;
       if (!hasRecent) {
-        const latestTime = Math.max(
-          ...resolved.map((b) => new Date(b.event_date || b.created_at).getTime())
-        );
+        const validTimes = resolved.map(getBetEventMs).filter((t) => !isNaN(t));
+        const latestTime = validTimes.length > 0 ? Math.max(...validTimes) : cutoffFromNow;
         cutoffMs = latestTime - (daysCount - 1) * 86400000;
       }
 
       periodBets = resolved.filter((b) => {
-        const t = new Date(b.event_date || b.created_at).getTime();
-        return t >= cutoffMs;
+        const t = getBetEventMs(b);
+        return !isNaN(t) && t >= cutoffMs;
       });
 
       if (periodBets.length === 0) {
@@ -149,7 +160,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
     }
 
-    // 3. Agrupar beneficio y estadísticas por día
+    // 3. Agrupar beneficio y estadísticas por día real del evento
     const dailyMap = new Map<
       string,
       {
@@ -164,8 +175,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     >();
 
     for (const b of periodBets) {
-      const rawDate = b.event_date || b.created_at;
-      const dateStr = rawDate.split('T')[0];
+      const dateStr = extractStableYMD(b);
+      if (!dateStr) continue;
       const cur = dailyMap.get(dateStr) || {
         dailyProfit: 0,
         valueProfit: 0,
@@ -286,13 +297,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     ];
 
     for (const b of bets) {
-      const dStr = b.event_date || b.created_at;
-      if (!dStr) continue;
-      const d = new Date(dStr);
-      if (isNaN(d.getTime())) continue;
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const ymd = extractStableYMD(b);
+      if (!ymd || !/^\d{4}-\d{2}/.test(ymd)) continue;
+      const year = parseInt(ymd.slice(0, 4), 10);
+      const month = parseInt(ymd.slice(5, 7), 10) - 1;
+      if (isNaN(year) || isNaN(month) || month < 0 || month > 11) continue;
+      const key = `${year}-${String(month + 1).padStart(2, '0')}`;
       if (!monthsMap.has(key)) {
-        monthsMap.set(key, `${MONTH_NAMES_ES[d.getMonth()]} ${d.getFullYear()}`);
+        monthsMap.set(key, `${MONTH_NAMES_ES[month]} ${year}`);
       }
     }
 
@@ -444,35 +456,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .slice(0, 5);
   }, [bets]);
 
-  // Función para determinar si una apuesta pertenece a una fecha (por event_date o created_at)
-  const isBetOnTargetDate = useCallback((b: Bet, targetDate: Date) => {
-    const ymd = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}-${String(targetDate.getDate()).padStart(2, '0')}`;
-    if (b.event_date && b.event_date.startsWith(ymd)) return true;
-    if (b.created_at && b.created_at.startsWith(ymd)) return true;
-    if (b.created_at) {
-      const d = new Date(b.created_at);
-      if (
-        !isNaN(d.getTime()) &&
-        d.getFullYear() === targetDate.getFullYear() &&
-        d.getMonth() === targetDate.getMonth() &&
-        d.getDate() === targetDate.getDate()
-      ) {
-        return true;
-      }
-    }
-    if (b.event_date) {
-      const d = new Date(b.event_date);
-      if (
-        !isNaN(d.getTime()) &&
-        d.getFullYear() === targetDate.getFullYear() &&
-        d.getMonth() === targetDate.getMonth() &&
-        d.getDate() === targetDate.getDate()
-      ) {
-        return true;
-      }
-    }
-    return false;
+  // Helper local YYYY-MM-DD sin desplazamientos de zona horaria
+  const toLocalYMD = useCallback((d: Date) => {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }, []);
+
+  // Determina si una apuesta pertenece a una fecha concreta usando EXCLUSIVAMENTE la fecha real del evento
+  // (event_date si existe; solo recurre a created_at cuando la apuesta no tiene event_date)
+  const isBetOnTargetDate = useCallback(
+    (b: Bet, targetDate: Date) => {
+      const betYMD = extractStableYMD(b);
+      if (!betYMD) return false;
+      return betYMD === toLocalYMD(targetDate);
+    },
+    [toLocalYMD]
+  );
 
   const todayDate = React.useMemo(() => new Date(), []);
   const yesterdayDate = React.useMemo(() => {
@@ -481,13 +479,47 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return d;
   }, []);
 
+  // Semana actual (Lunes a Domingo en horario local)
+  const { weekStartDate, weekEndDate, weekStartYMD, weekEndYMD } = React.useMemo(() => {
+    const start = new Date(todayDate);
+    const offsetFromMonday = (start.getDay() + 6) % 7;
+    start.setDate(start.getDate() - offsetFromMonday);
+    const end = new Date(start);
+    end.setDate(start.getDate() + 6);
+    return {
+      weekStartDate: start,
+      weekEndDate: end,
+      weekStartYMD: toLocalYMD(start),
+      weekEndYMD: toLocalYMD(end),
+    };
+  }, [todayDate, toLocalYMD]);
+
+  const sortBetsByEventDesc = useCallback((list: Bet[]) => {
+    return [...list].sort((a, b) => {
+      const ymdA = extractStableYMD(a) || '';
+      const ymdB = extractStableYMD(b) || '';
+      if (ymdA !== ymdB) return ymdB.localeCompare(ymdA);
+      return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+    });
+  }, []);
+
   const todayBets = React.useMemo(() => {
-    return bets.filter((b) => isBetOnTargetDate(b, todayDate));
-  }, [bets, todayDate, isBetOnTargetDate]);
+    return sortBetsByEventDesc(bets.filter((b) => isBetOnTargetDate(b, todayDate)));
+  }, [bets, todayDate, isBetOnTargetDate, sortBetsByEventDesc]);
 
   const yesterdayBets = React.useMemo(() => {
-    return bets.filter((b) => isBetOnTargetDate(b, yesterdayDate));
-  }, [bets, yesterdayDate, isBetOnTargetDate]);
+    return sortBetsByEventDesc(bets.filter((b) => isBetOnTargetDate(b, yesterdayDate)));
+  }, [bets, yesterdayDate, isBetOnTargetDate, sortBetsByEventDesc]);
+
+  const weekBets = React.useMemo(() => {
+    return sortBetsByEventDesc(
+      bets.filter((b) => {
+        const betYMD = extractStableYMD(b);
+        if (!betYMD) return false;
+        return betYMD >= weekStartYMD && betYMD <= weekEndYMD;
+      })
+    );
+  }, [bets, weekStartYMD, weekEndYMD, sortBetsByEventDesc]);
 
   const calculateDayStats = (dayBets: Bet[]) => {
     const profit = dayBets.reduce((acc, b) => {
@@ -521,12 +553,50 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const todayStats = React.useMemo(() => calculateDayStats(todayBets), [todayBets]);
   const yesterdayStats = React.useMemo(() => calculateDayStats(yesterdayBets), [yesterdayBets]);
+  const weekStats = React.useMemo(() => calculateDayStats(weekBets), [weekBets]);
 
-  const activeCardStats = dayCardPeriod === 'today' ? todayStats : yesterdayStats;
+  // Beneficio exacto del mes calendario actual (ej. Diciembre 2026, NO últimos 30 días)
+  const { currentMonthKey, currentMonthName, currentMonthStats } = React.useMemo(() => {
+    const monthNames = [
+      'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+      'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+    ];
+    const year = todayDate.getFullYear();
+    const month = todayDate.getMonth();
+    const key = `${year}-${String(month + 1).padStart(2, '0')}`;
+    const monthBets = bets.filter((b) => {
+      const ymd = extractStableYMD(b);
+      return ymd ? ymd.startsWith(key) : false;
+    });
+    return {
+      currentMonthKey: key,
+      currentMonthName: monthNames[month],
+      currentMonthStats: calculateDashboardMetrics(monthBets),
+    };
+  }, [bets, todayDate]);
 
-  const activeBreakdownStats = breakdownActiveTab === 'today' ? todayStats : yesterdayStats;
-  const activeBreakdownBets = breakdownActiveTab === 'today' ? todayBets : yesterdayBets;
-  const activeBreakdownDate = breakdownActiveTab === 'today' ? todayDate : yesterdayDate;
+  const activeTotalCardMetrics =
+    totalCardPeriod === 'total' ? strategyStats.total : currentMonthStats;
+
+  const activeCardStats =
+    dayCardPeriod === 'today'
+      ? todayStats
+      : dayCardPeriod === 'yesterday'
+      ? yesterdayStats
+      : weekStats;
+
+  const activeBreakdownStats =
+    breakdownActiveTab === 'today'
+      ? todayStats
+      : breakdownActiveTab === 'yesterday'
+      ? yesterdayStats
+      : weekStats;
+  const activeBreakdownBets =
+    breakdownActiveTab === 'today'
+      ? todayBets
+      : breakdownActiveTab === 'yesterday'
+      ? yesterdayBets
+      : weekBets;
 
   const formatBreakdownDate = (d: Date) => {
     const dayNames = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
@@ -536,6 +606,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     ];
     return `${dayNames[d.getDay()]}, ${d.getDate()} de ${monthNames[d.getMonth()]} de ${d.getFullYear()}`;
   };
+
+  const formatShortRangeDate = (d: Date) => {
+    const shortMonths = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+    return `${d.getDate()} ${shortMonths[d.getMonth()]}`;
+  };
+
+  const breakdownSubtitle =
+    breakdownActiveTab === 'today'
+      ? formatBreakdownDate(todayDate)
+      : breakdownActiveTab === 'yesterday'
+      ? formatBreakdownDate(yesterdayDate)
+      : `Semana actual (Lun ${formatShortRangeDate(weekStartDate)} – Dom ${formatShortRangeDate(weekEndDate)})`;
 
   // Atajo Esc para cerrar el modal de desglose
   useEffect(() => {
@@ -596,136 +678,190 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-          {/* 1. Beneficio Total Combinado */}
-          <div className="p-3.5 rounded-xl bg-zinc-950/80 border border-zinc-700/80 flex items-center justify-between">
-            <div className="space-y-1">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-zinc-300">
-                <DollarSign className="w-3.5 h-3.5 text-amber-400" />
-                <span>Beneficio Total Combinado</span>
+          {/* 1. Beneficio Total Combinado / Mensual (mes calendario actual) */}
+          <div className="p-3.5 rounded-xl bg-zinc-950/80 border border-zinc-700/80 flex flex-col justify-between gap-2">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-zinc-300 whitespace-nowrap">
+                  <DollarSign className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span className="truncate">
+                    {totalCardPeriod === 'total'
+                      ? 'Beneficio Total Combinado'
+                      : `Beneficio ${currentMonthName}`}
+                  </span>
+                </div>
+                <div
+                  className={`text-xl sm:text-2xl font-bold font-mono tabular-nums ${
+                    activeTotalCardMetrics.totalProfit >= 0
+                      ? 'text-emerald-400'
+                      : 'text-rose-400'
+                  }`}
+                >
+                  {activeTotalCardMetrics.totalProfit >= 0 ? '+' : ''}
+                  {activeTotalCardMetrics.totalProfit.toLocaleString('es-ES', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{' '}
+                  €
+                </div>
               </div>
               <div
-                className={`text-xl sm:text-2xl font-bold font-mono ${
-                  strategyStats.total.totalProfit >= 0
-                    ? 'text-emerald-400'
-                    : 'text-rose-400'
+                className={`p-2 rounded-xl border shrink-0 ${
+                  activeTotalCardMetrics.totalProfit >= 0
+                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                    : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
                 }`}
               >
-                {strategyStats.total.totalProfit >= 0 ? '+' : ''}
-                {strategyStats.total.totalProfit.toLocaleString('es-ES', {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}{' '}
-                €
-              </div>
-              <div className="text-[11px] text-zinc-400">
-                Balance en caja •{' '}
-                <strong className="text-zinc-200">
-                  {strategyStats.total.totalBets}
-                </strong>{' '}
-                registros
+                {activeTotalCardMetrics.totalProfit >= 0 ? (
+                  <ArrowUpRight className="w-4 h-4" />
+                ) : (
+                  <ArrowDownRight className="w-4 h-4" />
+                )}
               </div>
             </div>
-            <div
-              className={`p-2.5 rounded-xl border ${
-                strategyStats.total.totalProfit >= 0
-                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
-                  : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
-              }`}
-            >
-              {strategyStats.total.totalProfit >= 0 ? (
-                <ArrowUpRight className="w-5 h-5" />
-              ) : (
-                <ArrowDownRight className="w-5 h-5" />
-              )}
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center bg-zinc-900 border border-zinc-800 rounded-lg p-0.5 shadow-inner shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTotalCardPeriod('total')}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition whitespace-nowrap shrink-0 ${
+                    totalCardPeriod === 'total'
+                      ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                  title="Ver beneficio total acumulado"
+                >
+                  Total
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTotalCardPeriod('monthly')}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition whitespace-nowrap shrink-0 ${
+                    totalCardPeriod === 'monthly'
+                      ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                  title={`Ver beneficio de ${currentMonthName} (${currentMonthKey})`}
+                >
+                  Mensual
+                </button>
+              </div>
+
+              <span className="text-[11px] text-zinc-400 whitespace-nowrap shrink-0 truncate">
+                <strong className="text-zinc-200 font-mono tabular-nums">
+                  {activeTotalCardMetrics.totalBets}
+                </strong>{' '}
+                reg.
+              </span>
             </div>
           </div>
 
-          {/* 2. Beneficio de Hoy / Ayer (con selector rápido y desglose interactivo) */}
+          {/* 2. Beneficio de Hoy / Ayer / Semana (con selector rápido y desglose interactivo) */}
           <div
             onClick={() => {
               setBreakdownActiveTab(dayCardPeriod);
               setIsDayBreakdownOpen(true);
             }}
-            className="group cursor-pointer p-3.5 rounded-xl bg-zinc-950/80 border border-sky-500/30 hover:border-sky-500/60 hover:bg-zinc-950/95 transition-all shadow-sm hover:shadow-sky-500/10 flex items-center justify-between relative"
-            title="Haz clic para ver el desglose detallado de apuestas de hoy o ayer"
+            className="group cursor-pointer p-3.5 rounded-xl bg-zinc-950/80 border border-sky-500/30 hover:border-sky-500/60 hover:bg-zinc-950/95 transition-all shadow-sm hover:shadow-sky-500/10 flex flex-col justify-between gap-2 relative"
+            title="Haz clic para ver el desglose detallado de apuestas de hoy, ayer o esta semana"
           >
-            <div className="space-y-1 w-full mr-2">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-sky-400">
-                  <Calendar className="w-3.5 h-3.5" />
-                  <span>{dayCardPeriod === 'today' ? 'Beneficio Hoy' : 'Beneficio Ayer'}</span>
+            {/* Fila superior: Título y flecha de tendencia */}
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-sky-400 whitespace-nowrap">
+                  <Calendar className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {dayCardPeriod === 'today'
+                      ? 'Beneficio Hoy'
+                      : dayCardPeriod === 'yesterday'
+                      ? 'Beneficio Ayer'
+                      : 'Beneficio Semana'}
+                  </span>
                 </div>
-                {/* Botón pequeño para alternar ver hoy o ayer */}
+
                 <div
-                  className="flex items-center bg-zinc-900 border border-zinc-800 rounded-lg p-0.5 shadow-inner"
-                  onClick={(e) => e.stopPropagation()}
+                  className={`text-xl sm:text-2xl font-bold font-mono tabular-nums ${
+                    activeCardStats.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => setDayCardPeriod('today')}
-                    className={`px-2 py-0.5 rounded text-[10px] font-bold transition ${
-                      dayCardPeriod === 'today'
-                        ? 'bg-sky-500 text-zinc-950 shadow-sm'
-                        : 'text-zinc-400 hover:text-white'
-                    }`}
-                    title="Ver beneficio de hoy"
-                  >
-                    Hoy
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDayCardPeriod('yesterday')}
-                    className={`px-2 py-0.5 rounded text-[10px] font-bold transition ${
-                      dayCardPeriod === 'yesterday'
-                        ? 'bg-sky-500 text-zinc-950 shadow-sm'
-                        : 'text-zinc-400 hover:text-white'
-                    }`}
-                    title="Ver beneficio de ayer"
-                  >
-                    Ayer
-                  </button>
+                  {activeCardStats.profit >= 0 ? '+' : ''}
+                  {activeCardStats.profit.toLocaleString('es-ES', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{' '}
+                  €
                 </div>
               </div>
 
               <div
-                className={`text-xl sm:text-2xl font-bold font-mono ${
-                  activeCardStats.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                className={`p-2 rounded-xl border shrink-0 ${
+                  activeCardStats.profit >= 0
+                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                    : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
                 }`}
               >
-                {activeCardStats.profit >= 0 ? '+' : ''}
-                {activeCardStats.profit.toLocaleString('es-ES', {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}{' '}
-                €
-              </div>
-
-              <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                <span>
-                  {dayCardPeriod === 'today' ? 'Hoy' : 'Ayer'} •{' '}
-                  <strong className="text-zinc-200">
-                    {activeCardStats.betsCount}
-                  </strong>{' '}
-                  {activeCardStats.betsCount === 1 ? 'apuesta' : 'apuestas'}
-                </span>
-                <span className="text-[10px] text-sky-400 group-hover:text-sky-300 font-semibold flex items-center gap-0.5 transition">
-                  Ver desglose <ChevronRight className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
-                </span>
+                {activeCardStats.profit >= 0 ? (
+                  <ArrowUpRight className="w-4 h-4" />
+                ) : (
+                  <ArrowDownRight className="w-4 h-4" />
+                )}
               </div>
             </div>
 
-            <div
-              className={`p-2.5 rounded-xl border shrink-0 ${
-                activeCardStats.profit >= 0
-                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
-                  : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
-              }`}
-            >
-              {activeCardStats.profit >= 0 ? (
-                <ArrowUpRight className="w-5 h-5" />
-              ) : (
-                <ArrowDownRight className="w-5 h-5" />
-              )}
+            {/* Fila inferior: Selector Hoy / Ayer / Semana + enlace al desglose */}
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div
+                className="flex items-center bg-zinc-900 border border-zinc-800 rounded-lg p-0.5 shadow-inner shrink-0"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={() => setDayCardPeriod('today')}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition whitespace-nowrap shrink-0 ${
+                    dayCardPeriod === 'today'
+                      ? 'bg-sky-500 text-zinc-950 shadow-sm'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                  title="Ver beneficio de hoy"
+                >
+                  Hoy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDayCardPeriod('yesterday')}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition whitespace-nowrap shrink-0 ${
+                    dayCardPeriod === 'yesterday'
+                      ? 'bg-sky-500 text-zinc-950 shadow-sm'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                  title="Ver beneficio de ayer"
+                >
+                  Ayer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDayCardPeriod('week')}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition whitespace-nowrap shrink-0 ${
+                    dayCardPeriod === 'week'
+                      ? 'bg-sky-500 text-zinc-950 shadow-sm'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                  title={`Ver beneficio de la semana (${formatShortRangeDate(weekStartDate)} – ${formatShortRangeDate(weekEndDate)})`}
+                >
+                  Semana
+                </button>
+              </div>
+
+              <span className="text-[10px] text-sky-400 group-hover:text-sky-300 font-semibold flex items-center gap-0.5 transition whitespace-nowrap shrink-0">
+                <span>
+                  <strong className="text-zinc-200 font-mono tabular-nums">
+                    {activeCardStats.betsCount}
+                  </strong>{' '}
+                  ap.
+                </span>
+                <ChevronRight className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
+              </span>
             </div>
           </div>
 
@@ -2035,7 +2171,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* Sección Final: Estadísticas Avanzadas */}
       <AdvancedAnalyticsSection bets={bets} />
 
-      {/* MODAL: Desglose de Ganancias y Pérdidas de Hoy y Ayer */}
+      {/* MODAL: Desglose de Ganancias y Pérdidas de Hoy, Ayer y Semana */}
       {isDayBreakdownOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in"
@@ -2055,11 +2191,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <h3 className="text-base font-bold text-white flex items-center gap-2">
                     <span>Desglose de Apuestas</span>
                     <span className="text-xs px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/30 font-semibold">
-                      {breakdownActiveTab === 'today' ? 'Hoy' : 'Ayer'}
+                      {breakdownActiveTab === 'today'
+                        ? 'Hoy'
+                        : breakdownActiveTab === 'yesterday'
+                        ? 'Ayer'
+                        : 'Semana'}
                     </span>
                   </h3>
                   <p className="text-xs text-zinc-400">
-                    {formatBreakdownDate(activeBreakdownDate)}
+                    {breakdownSubtitle}
                   </p>
                 </div>
               </div>
@@ -2073,23 +2213,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
             </div>
 
-            {/* Pestañas para alternar entre Hoy y Ayer dentro del modal */}
-            <div className="flex border-b border-zinc-800 bg-zinc-950/40 px-5 pt-2">
+            {/* Pestañas para alternar entre Hoy, Ayer y Semana dentro del modal */}
+            <div className="flex border-b border-zinc-800 bg-zinc-950/40 px-3 sm:px-5 pt-2 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setBreakdownActiveTab('today')}
-                className={`flex-1 pb-2.5 text-xs font-bold transition flex items-center justify-center gap-2 border-b-2 ${
+                className={`flex-1 pb-2.5 px-2 text-xs font-bold transition flex items-center justify-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 ${
                   breakdownActiveTab === 'today'
                     ? 'text-sky-400 border-sky-500 bg-sky-500/5'
                     : 'text-zinc-400 border-transparent hover:text-zinc-200'
                 }`}
               >
-                <span>📅 Hoy</span>
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-zinc-800 text-zinc-300">
+                <span>Hoy</span>
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-zinc-800 text-zinc-300 font-mono tabular-nums">
                   {todayBets.length}
                 </span>
                 <span
-                  className={`text-[11px] font-mono font-bold ${
+                  className={`text-[11px] font-mono tabular-nums font-bold ${
                     todayStats.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
@@ -2099,34 +2239,55 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <button
                 type="button"
                 onClick={() => setBreakdownActiveTab('yesterday')}
-                className={`flex-1 pb-2.5 text-xs font-bold transition flex items-center justify-center gap-2 border-b-2 ${
+                className={`flex-1 pb-2.5 px-2 text-xs font-bold transition flex items-center justify-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 ${
                   breakdownActiveTab === 'yesterday'
                     ? 'text-sky-400 border-sky-500 bg-sky-500/5'
                     : 'text-zinc-400 border-transparent hover:text-zinc-200'
                 }`}
               >
-                <span>📅 Ayer</span>
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-zinc-800 text-zinc-300">
+                <span>Ayer</span>
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-zinc-800 text-zinc-300 font-mono tabular-nums">
                   {yesterdayBets.length}
                 </span>
                 <span
-                  className={`text-[11px] font-mono font-bold ${
+                  className={`text-[11px] font-mono tabular-nums font-bold ${
                     yesterdayStats.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
                   ({yesterdayStats.profit >= 0 ? '+' : ''}{yesterdayStats.profit.toFixed(2)}€)
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => setBreakdownActiveTab('week')}
+                className={`flex-1 pb-2.5 px-2 text-xs font-bold transition flex items-center justify-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 ${
+                  breakdownActiveTab === 'week'
+                    ? 'text-sky-400 border-sky-500 bg-sky-500/5'
+                    : 'text-zinc-400 border-transparent hover:text-zinc-200'
+                }`}
+              >
+                <span>Semana</span>
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-zinc-800 text-zinc-300 font-mono tabular-nums">
+                  {weekBets.length}
+                </span>
+                <span
+                  className={`text-[11px] font-mono tabular-nums font-bold ${
+                    weekStats.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  ({weekStats.profit >= 0 ? '+' : ''}{weekStats.profit.toFixed(2)}€)
+                </span>
+              </button>
             </div>
 
-            {/* Resumen Métrico Rápido del día seleccionado */}
+            {/* Resumen Métrico Rápido del periodo seleccionado */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 p-4 bg-zinc-950/60 border-b border-zinc-800 text-xs">
               <div className="p-2.5 rounded-xl bg-zinc-900/80 border border-zinc-800">
                 <span className="text-[10px] uppercase font-bold text-zinc-400 block mb-0.5">
                   Beneficio Neto
                 </span>
                 <span
-                  className={`text-base font-extrabold font-mono ${
+                  className={`text-base font-extrabold font-mono tabular-nums ${
                     activeBreakdownStats.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
@@ -2138,16 +2299,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span className="text-[10px] uppercase font-bold text-zinc-400 block mb-0.5">
                   Total Apostado (Stake)
                 </span>
-                <span className="text-base font-extrabold font-mono text-zinc-200">
+                <span className="text-base font-extrabold font-mono tabular-nums text-zinc-200">
                   {activeBreakdownStats.totalStake.toFixed(2)} €
                 </span>
               </div>
               <div className="p-2.5 rounded-xl bg-zinc-900/80 border border-zinc-800">
                 <span className="text-[10px] uppercase font-bold text-zinc-400 block mb-0.5">
-                  ROI del Día
+                  {breakdownActiveTab === 'week' ? 'ROI de la Semana' : 'ROI del Día'}
                 </span>
                 <span
-                  className={`text-base font-extrabold font-mono ${
+                  className={`text-base font-extrabold font-mono tabular-nums ${
                     activeBreakdownStats.roi >= 0 ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
@@ -2159,7 +2320,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span className="text-[10px] uppercase font-bold text-zinc-400 block mb-0.5">
                   Resultado de Apuestas
                 </span>
-                <span className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5 pt-0.5">
+                <span className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5 pt-0.5 font-mono tabular-nums">
                   <span className="text-emerald-400 font-bold">{activeBreakdownStats.wonCount}W</span>
                   <span>•</span>
                   <span className="text-rose-400 font-bold">{activeBreakdownStats.lostCount}L</span>
@@ -2175,7 +2336,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             </div>
 
-            {/* Listado de apuestas del día */}
+            {/* Listado de apuestas del periodo */}
             <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
               {activeBreakdownBets.length === 0 ? (
                 <div className="text-center py-12 px-4 space-y-3">
@@ -2184,10 +2345,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </div>
                   <div>
                     <h4 className="text-sm font-bold text-zinc-300">
-                      No hay apuestas registradas en {breakdownActiveTab === 'today' ? 'hoy' : 'ayer'}
+                      No hay apuestas registradas{' '}
+                      {breakdownActiveTab === 'today'
+                        ? 'hoy'
+                        : breakdownActiveTab === 'yesterday'
+                        ? 'ayer'
+                        : 'esta semana'}
                     </h4>
                     <p className="text-xs text-zinc-500 max-w-sm mx-auto mt-1">
-                      Las apuestas que añadas para esta fecha o creadas en este día aparecerán desglosadas aquí con su beneficio individual.
+                      Las apuestas cuya fecha real del evento corresponda a este periodo aparecerán desglosadas aquí con su beneficio individual.
                     </p>
                   </div>
                   {onOpenNewBet && (
@@ -2212,6 +2378,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   const isVoid = b.status === 'void';
                   const isMatched = b.category === 'matched';
                   const potentialProfit = Number((b.stake * (b.odds - 1)).toFixed(2));
+                  const eventYMD = extractStableYMD(b);
+                  const eventDateLabel =
+                    eventYMD && /^\d{4}-\d{2}-\d{2}$/.test(eventYMD)
+                      ? `${eventYMD.slice(8, 10)}/${eventYMD.slice(5, 7)}/${eventYMD.slice(0, 4)}`
+                      : '';
 
                   return (
                     <div
@@ -2238,14 +2409,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               • {b.sport}
                             </span>
                           )}
-                          <span className="text-[10px] text-zinc-500 font-mono">
-                            {b.created_at
-                              ? new Date(b.created_at).toLocaleTimeString([], {
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })
-                              : ''}
-                          </span>
+                          {eventDateLabel && (
+                            <span className="text-[10px] text-zinc-400 font-mono tabular-nums">
+                              {breakdownActiveTab === 'week' ? eventDateLabel : `Evento: ${eventDateLabel}`}
+                            </span>
+                          )}
                         </div>
 
                         <div className="text-sm font-semibold text-white">

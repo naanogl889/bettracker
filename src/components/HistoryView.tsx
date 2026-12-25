@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { Bet, BetFilter, BetStatus } from '../types/bets';
 import { COMMON_BOOKMAKERS, COMMON_SPORTS } from '../data/sampleBets';
+import { extractStableYMD, parseLocalDateFromYMD } from '../utils/metrics';
 
 interface HistoryViewProps {
   bets: Bet[];
@@ -46,7 +47,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     'all' | 'today' | '7days' | '30days'
   >('all');
   const [sortBy, setSortBy] = useState<'created_at' | 'event_date' | 'stake' | 'odds' | 'profit'>(
-    'created_at'
+    'event_date'
   );
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -110,25 +111,46 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           return false;
         }
 
-        // Rango de fechas
+        // Rango de fechas usando estrictamente la fecha real del evento (sin desfase UTC)
         if (dateRangeFilter !== 'all') {
-          const betDate = new Date(bet.event_date || bet.created_at).getTime();
-          const diffDays = (now - betDate) / (1000 * 3600 * 24);
+          const betYMD = extractStableYMD(bet);
+          if (!betYMD) return false;
 
-          if (dateRangeFilter === 'today' && diffDays > 1.5) return false;
-          if (dateRangeFilter === '7days' && diffDays > 7.5) return false;
-          if (dateRangeFilter === '30days' && diffDays > 30.5) return false;
+          const todayLocal = new Date(now);
+          todayLocal.setHours(12, 0, 0, 0);
+          const todayYMD = `${todayLocal.getFullYear()}-${String(todayLocal.getMonth() + 1).padStart(2, '0')}-${String(todayLocal.getDate()).padStart(2, '0')}`;
+
+          if (dateRangeFilter === 'today' && betYMD !== todayYMD) return false;
+
+          const betLocalMs = parseLocalDateFromYMD(betYMD).getTime();
+          const diffDays = Math.round((todayLocal.getTime() - betLocalMs) / (1000 * 3600 * 24));
+
+          if (dateRangeFilter === '7days' && (diffDays < 0 || diffDays > 6)) return false;
+          if (dateRangeFilter === '30days' && (diffDays < 0 || diffDays > 29)) return false;
         }
 
         return true;
       })
       .sort((a, b) => {
+        if (sortBy === 'event_date') {
+          const ymdA = extractStableYMD(a) || '';
+          const ymdB = extractStableYMD(b) || '';
+          if (ymdA !== ymdB) {
+            return sortOrder === 'asc'
+              ? ymdA.localeCompare(ymdB)
+              : ymdB.localeCompare(ymdA);
+          }
+          const tA = new Date(a.created_at).getTime();
+          const tB = new Date(b.created_at).getTime();
+          return sortOrder === 'asc' ? tA - tB : tB - tA;
+        }
+
         let valA: any = a[sortBy];
         let valB: any = b[sortBy];
 
-        if (sortBy === 'created_at' || sortBy === 'event_date') {
-          valA = new Date(a[sortBy] || a.created_at).getTime();
-          valB = new Date(b[sortBy] || b.created_at).getTime();
+        if (sortBy === 'created_at') {
+          valA = new Date(a.created_at).getTime();
+          valB = new Date(b.created_at).getTime();
         }
 
         if (sortOrder === 'asc') {
@@ -416,9 +438,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       {/* Fecha */}
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <div className="font-semibold text-white">
-                          {bet.event_date
-                            ? bet.event_date
-                            : bet.created_at.split('T')[0]}
+                          {extractStableYMD(bet) || bet.created_at.split('T')[0]}
                         </div>
                         <div className="text-[10px] text-zinc-500 font-mono">
                           {new Date(bet.created_at).toLocaleTimeString('es-ES', {
@@ -571,7 +591,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   {selectedBetDetail.status === 'void' && '⚪ Nula'}
                 </span>
                 <span className="text-xs text-zinc-400 font-mono">
-                  {selectedBetDetail.event_date ||
+                  {extractStableYMD(selectedBetDetail) ||
                     selectedBetDetail.created_at.split('T')[0]}
                 </span>
               </div>

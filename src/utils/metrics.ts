@@ -105,25 +105,26 @@ export function calculateDashboardMetrics(bets: Bet[]): DashboardMetrics {
 export function calculateCumulativeProfit(
   bets: Bet[]
 ): CumulativeProfitPoint[] {
-  // Ordenar apuestas resueltas por fecha de creación o de evento
+  // Ordenar apuestas resueltas por fecha real del evento (fallback created_at solo si falta event_date)
   const resolved = bets
     .filter((b) => b.status === 'won' || b.status === 'lost')
     .sort((a, b) => {
-      const dateA = a.event_date || a.created_at;
-      const dateB = b.event_date || b.created_at;
-      return new Date(dateA).getTime() - new Date(dateB).getTime();
+      const ymdA = extractStableYMD(a) || '';
+      const ymdB = extractStableYMD(b) || '';
+      if (ymdA !== ymdB) return ymdA.localeCompare(ymdB);
+      return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
     });
 
   if (resolved.length === 0) {
     return [];
   }
 
-  // Agrupar beneficio por día
+  // Agrupar beneficio por día real del evento
   const dailyMap = new Map<string, { profit: number; count: number }>();
 
   for (const bet of resolved) {
-    const rawDate = bet.event_date || bet.created_at;
-    const dateStr = rawDate.split('T')[0];
+    const dateStr = extractStableYMD(bet);
+    if (!dateStr) continue;
     const current = dailyMap.get(dateStr) || { profit: 0, count: 0 };
     dailyMap.set(dateStr, {
       profit: current.profit + bet.profit,
@@ -131,9 +132,7 @@ export function calculateCumulativeProfit(
     });
   }
 
-  const sortedDates = Array.from(dailyMap.keys()).sort(
-    (a, b) => new Date(a).getTime() - new Date(b).getTime()
-  );
+  const sortedDates = Array.from(dailyMap.keys()).sort((a, b) => a.localeCompare(b));
 
   let cumulative = 0;
   const points: CumulativeProfitPoint[] = [];
@@ -238,9 +237,20 @@ export function calculateBookmakerStats(
   ];
 
   const getMonthInfo = (dateStr?: string) => {
+    const trimmed = dateStr?.trim();
+    if (trimmed && /^\d{4}-\d{2}/.test(trimmed)) {
+      const year = parseInt(trimmed.slice(0, 4), 10);
+      const month = parseInt(trimmed.slice(5, 7), 10) - 1;
+      if (!isNaN(year) && !isNaN(month) && month >= 0 && month <= 11) {
+        return {
+          monthKey: `${year}-${String(month + 1).padStart(2, '0')}`,
+          monthLabel: `${MONTH_NAMES_ES[month]} ${String(year).slice(-2)}`,
+        };
+      }
+    }
     let d: Date;
-    if (dateStr) {
-      d = new Date(dateStr);
+    if (trimmed) {
+      d = new Date(trimmed);
       if (isNaN(d.getTime())) {
         d = new Date();
       }
@@ -319,8 +329,8 @@ export function calculateBookmakerStats(
       current.voidCount++;
     }
 
-    // Acumular en desglose mensual
-    const betDateStr = bet.event_date || bet.created_at;
+    // Acumular en desglose mensual usando la fecha real del evento
+    const betDateStr = extractStableYMD(bet) || undefined;
     const { monthKey, monthLabel } = getMonthInfo(betDateStr);
     let mData = current.monthlyMap.get(monthKey);
     if (!mData) {
@@ -461,7 +471,9 @@ export function calculateSportStats(bets: Bet[]): SportStat[] {
  * Calcula comparativas (últimos 30 días vs anteriores, racha, etc.)
  */
 export function calculateComparativeMetrics(bets: Bet[]) {
-  const now = new Date().getTime();
+  const todayLocalNoon = new Date();
+  todayLocalNoon.setHours(12, 0, 0, 0);
+  const now = todayLocalNoon.getTime();
   const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
 
   const resolved = bets.filter(
@@ -474,11 +486,14 @@ export function calculateComparativeMetrics(bets: Bet[]) {
   let stakePrev30 = 0;
 
   for (const b of resolved) {
-    const time = new Date(b.event_date || b.created_at).getTime();
-    if (now - time <= thirtyDaysMs) {
+    const ymd = extractStableYMD(b);
+    if (!ymd) continue;
+    const time = parseLocalDateFromYMD(ymd).getTime();
+    const diff = now - time;
+    if (diff >= 0 && diff < thirtyDaysMs) {
       profitLast30 += b.profit;
       stakeLast30 += b.stake;
-    } else if (now - time <= thirtyDaysMs * 2) {
+    } else if (diff >= thirtyDaysMs && diff < thirtyDaysMs * 2) {
       profitPrev30 += b.profit;
       stakePrev30 += b.stake;
     }
@@ -490,12 +505,13 @@ export function calculateComparativeMetrics(bets: Bet[]) {
     stakePrev30 > 0 ? (profitPrev30 / stakePrev30) * 100 : 0;
   const roiDiff = Number((roiLast30 - roiPrev30).toFixed(1));
 
-  // Racha actual (W o L seguidas)
-  const sorted = [...resolved].sort(
-    (a, b) =>
-      new Date(b.event_date || b.created_at).getTime() -
-      new Date(a.event_date || a.created_at).getTime()
-  );
+  // Racha actual (W o L seguidas) ordenada por fecha real del evento
+  const sorted = [...resolved].sort((a, b) => {
+    const ymdA = extractStableYMD(a) || '';
+    const ymdB = extractStableYMD(b) || '';
+    if (ymdA !== ymdB) return ymdB.localeCompare(ymdA);
+    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+  });
 
   let currentStreak = 0;
   let streakType: 'W' | 'L' | 'N' = 'N';
@@ -554,7 +570,9 @@ export function calculateStrategyStats(bets: Bet[]) {
  * Extrae una fecha YYYY-MM-DD estable evitando desplazamientos por zona horaria
  */
 export function extractStableYMD(bet: Bet): string | null {
-  const raw = bet.event_date || bet.created_at;
+  const eventRaw = bet.event_date?.trim();
+  const createdRaw = bet.created_at?.trim();
+  const raw = eventRaw || createdRaw;
   if (!raw) return null;
   if (/^\d{4}-\d{2}-\d{2}/.test(raw)) {
     return raw.slice(0, 10);

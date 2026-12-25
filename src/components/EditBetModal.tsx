@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { X, CheckCircle2, Trophy, DollarSign, Calendar } from 'lucide-react';
 import { Bet, BetStatus } from '../types/bets';
 import { COMMON_BOOKMAKERS, COMMON_SPORTS } from '../data/sampleBets';
+import { extractStableYMD } from '../utils/metrics';
 
 interface EditBetModalProps {
   bet: Bet | null;
@@ -32,7 +33,7 @@ export const EditBetModal: React.FC<EditBetModalProps> = ({
       setBookmaker(bet.bookmaker);
       setEvent(bet.event || '');
       setSport(bet.sport || 'Fútbol');
-      setEventDate(bet.event_date || bet.created_at.split('T')[0]);
+      setEventDate(extractStableYMD(bet) || '');
       setStatus(bet.status);
       setError(null);
     }
@@ -73,7 +74,7 @@ export const EditBetModal: React.FC<EditBetModalProps> = ({
       bookmaker: bookmaker.trim(),
       event: event.trim() || undefined,
       sport: sport.trim() || undefined,
-      event_date: eventDate || undefined,
+      event_date: eventDate.trim() || extractStableYMD(bet) || undefined,
       status,
       profit,
     });

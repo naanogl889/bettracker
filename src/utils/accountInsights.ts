@@ -3,6 +3,7 @@ import {
   calculateAdvancedBookmakerInsights,
   calculateRiskAndStreakMetrics,
   calculateWeekdayStats,
+  extractStableYMD,
 } from './metrics';
 
 export type InsightCategory = 'operators' | 'weekly' | 'monthly' | 'records';
@@ -46,12 +47,7 @@ const MONTH_NAMES_ES = [
 ];
 
 function extractYMD(bet: Bet): string | null {
-  const raw = bet.event_date || bet.created_at;
-  if (!raw) return null;
-  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
-  const d = new Date(raw);
-  if (isNaN(d.getTime())) return null;
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return extractStableYMD(bet);
 }
 
 function formatDMY(ymd: string): string {
